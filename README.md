@@ -6,12 +6,16 @@
 
 A [Telegram™ Bot API](https://core.telegram.org/bots/api) client for
 [Jennifer](https://jennifer-lang.dev/) programs: send messages, photos and
-files, attach inline keyboards, and poll for updates. Replaces the `telegram`
-module of Jennifer's standard library (shipped since 0.18.0, deprecated from
-0.26.0, removed in 0.28.0); the API is unchanged, only the import differs.
+files, attach inline keyboards and edit them on a button press, set the
+command menu, and receive updates by polling or through a webhook. Replaces
+the `telegram` module of Jennifer's standard library (shipped since 0.18.0,
+deprecated from 0.26.0, removed in 0.28.0) with the same API and more; only
+the import differs.
+
+This deck is part of [Deckyard](https://github.com/deckyard), community decks for [Jennifer](https://jennifer-lang.dev/).
 
 Up to 0.3.0 this deck was `@jennifer/telegram`. To switch, change the `[decks]`
-entry to `"@deckyard/telegram" = "^0.4.0"` and the imports to `"@deckyard/telegram/"`.
+entry to `"@deckyard/telegram" = "^0.5.0"` and the imports to `"@deckyard/telegram/"`.
 
 **[Documentation](https://deckyard.github.io/deck-telegram/)**
 
@@ -33,7 +37,8 @@ def bot as telegram.Bot init telegram.bot(os.getEnv("TELEGRAM_BOT_TOKEN"));
 telegram.sendMessage($bot, 12345678, "deploy finished");
 ```
 
-`examples/send.j` sends a plain message and one with a URL button.
+`examples/send.j` sends a plain message and one with a URL button;
+`examples/counter.j` is an interactive bot whose buttons edit its own message.
 
 ## Requirements
 
