@@ -5,10 +5,11 @@
 /**
  * A Telegram Bot API client over the `http` client + `json`. Hold a `Bot`
  * (token + API base URL), send messages with `sendMessage` / `sendPhoto` /
- * `sendChatAction`, identify the bot with `getMe`, and poll for incoming
- * updates with `getUpdates` (long-poll). Larger than the one-shot notifiers
- * (`slack` / `discord` / `gotify`): `getUpdates` drives a stateful receive loop
- * where the caller advances the `offset` past each processed update.
+ * `sendChatAction`, edit them on a button press (`editMessageTextWithKeyboard`),
+ * set the command menu (`setMyCommands`), identify the bot with `getMe`, and
+ * receive updates tagged by kind by long polling (`getUpdates`, where the
+ * caller advances the `offset` past each processed update) or through a
+ * webhook (`setWebhook`, `webhookUpdate` in a `web` route).
  *
  * Needs the default `jennifer` binary (uses `net` via `http`). Every failure
  * throws a `telegram.TelegramError` (kind `"telegram"`), except the generic
@@ -40,9 +41,13 @@ use fs;
 use lists;
 use net;
 use path;
+use hash;
+use regex;
+use time;
 import "http.j" as http;
 import "multipart.j" as multipart;
 import "uri.j" as uri;
+import "web.j" as web;
 
 # The public Telegram Bot API base (overridable for a self-hosted API server or
 # tests via `botWith`).
@@ -54,6 +59,23 @@ def const DEFAULT_TIMEOUT_MS as int init 30000;
 # token redacted): a reached cap, a deadline, a connection closed mid-answer,
 # a cancelled task. A socket failure (kind "net") goes through netFailed.
 def const GENERIC_KINDS as list of string init ["limit", "timeout", "closed", "cancelled"];
+
+/** The header Telegram sends a webhook's secret token in. */
+export def const WEBHOOK_SECRET_HEADER as string init "X-Telegram-Bot-Api-Secret-Token";
+
+# The update kinds whose payload is a message (read into Update.message).
+def const MESSAGE_KINDS as list of string init [
+    "message",
+    "edited_message",
+    "channel_post",
+    "edited_channel_post"
+];
+
+# A webhook secret token: 1-256 of A-Z, a-z, 0-9, _ and - (Bot API).
+def const SECRET_TOKEN_PATTERN as string init '^[A-Za-z0-9_-]{1,256}$';
+
+# A bot command: 1-32 of a-z, 0-9 and _ (Bot API).
+def const COMMAND_PATTERN as string init '^[a-z0-9_]{1,32}$';
 
 /**
  * A bot: an API token and the API base URL.
@@ -85,24 +107,33 @@ export def struct User {
  * @field chatId {int} the chat id the message belongs to
  * @field text {string} the message text ("" for non-text messages)
  * @field date {int} the send date as a Unix timestamp
+ * @field from {User} the sender (zero-valued in a channel, where there is none)
  */
 export def struct Message {
     messageId as int,
     chatId as int,
     text as string,
-    date as int
+    date as int,
+    from as User
 };
 
 /**
- * One polled update.
+ * One update, tagged by its kind.
  * @field updateId {int} the update id (advance the poll `offset` to this + 1)
- * @field hasMessage {bool} whether this update carries a `message`
- * @field message {Message} the message (zero-valued when `hasMessage` is false)
+ * @field kind {string} the update's payload: "message", "edited_message",
+ *        "channel_post", "edited_channel_post", "callback_query", or any other
+ *        Bot API update field ("my_chat_member", ...); "" when it has none
+ * @field hasMessage {bool} whether this update is a new `message` (kind "message")
+ * @field message {Message} the message of the four message kinds (zero-valued otherwise)
+ * @field callbackQuery {CallbackQuery} the button press of kind "callback_query"
+ *        (zero-valued otherwise)
  */
 export def struct Update {
     updateId as int,
+    kind as string,
     hasMessage as bool,
-    message as Message
+    message as Message,
+    callbackQuery as CallbackQuery
 };
 
 /**
@@ -126,12 +157,46 @@ export def struct Button {
  * @field from {User} the user who pressed the button
  * @field data {string} the button's `callbackData` ("" if none)
  * @field messageId {int} the id of the message the button is attached to (0 if absent)
+ * @field chatId {int} the chat of that message (0 for a button under an inline-mode message)
+ * @field inlineMessageId {string} the inline-mode message's id ("" for a chat message)
  */
 export def struct CallbackQuery {
     id as string,
     from as User,
     data as string,
-    messageId as int
+    messageId as int,
+    chatId as int,
+    inlineMessageId as string
+};
+
+/**
+ * One entry of the bot's command menu.
+ * @field command {string} the command without "/" (1-32 of a-z, 0-9, _)
+ * @field description {string} what it does (1-256 characters)
+ */
+export def struct BotCommand {
+    command as string,
+    description as string
+};
+
+/**
+ * The bot's webhook as Telegram reports it (`getWebhookInfo`).
+ * @field url {string} the webhook URL, "" when updates are polled
+ * @field hasCustomCertificate {bool} whether a self-signed certificate was uploaded
+ * @field pendingUpdateCount {int} updates waiting for delivery
+ * @field lastErrorDate {int} Unix time of the last delivery error, 0 if none
+ * @field lastErrorMessage {string} that error, "" if none
+ * @field maxConnections {int} the simultaneous delivery connections allowed
+ * @field ipAddress {string} the address Telegram resolved the URL's host to
+ */
+export def struct WebhookInfo {
+    url as string,
+    hasCustomCertificate as bool,
+    pendingUpdateCount as int,
+    lastErrorDate as int,
+    lastErrorMessage as string,
+    maxConnections as int,
+    ipAddress as string
 };
 
 /**
@@ -395,53 +460,52 @@ func callMultipart(b as Bot, method as string, form as multipart.Built, timeoutM
 # parseUser reads a User object at `base`.
 # A field of the wrong JSON type throws a telegram error.
 func parseUser(node as json.Value, base as string) {
-    def id as int init 0;
-    def isBot as bool init false;
-    def firstName as string init "";
-    def username as string init "";
+    requireObject($node, $base);
+    def u as User;
     try {
-        if (json.has($node, $base + "/id")) {
-            $id = json.asInt($node, $base + "/id");
-        }
-        if (json.has($node, $base + "/is_bot")) {
-            $isBot = json.asBool($node, $base + "/is_bot");
-        }
-        if (json.has($node, $base + "/first_name")) {
-            $firstName = json.asString($node, $base + "/first_name");
-        }
+        # id, is_bot and first_name are always present in a Bot API User.
+        $u.id = json.asInt($node, $base + "/id");
+        $u.isBot = json.asBool($node, $base + "/is_bot");
+        $u.firstName = json.asString($node, $base + "/first_name");
         if (json.has($node, $base + "/username")) {
-            $username = json.asString($node, $base + "/username");
+            $u.username = json.asString($node, $base + "/username");
         }
     } catch (e) {
         malformed($e);
     }
-    return User{id: $id, isBot: $isBot, firstName: $firstName, username: $username};
+    return $u;
 }
 
 # parseMessage reads a Message object at `base`.
 # A field of the wrong JSON type throws a telegram error.
 func parseMessage(node as json.Value, base as string) {
-    def msgId as int init 0;
-    def chatId as int init 0;
-    def text as string init "";
-    def date as int init 0;
+    requireObject($node, $base);
+    def m as Message;
     try {
-        if (json.has($node, $base + "/message_id")) {
-            $msgId = json.asInt($node, $base + "/message_id");
-        }
-        if (json.has($node, $base + "/chat/id")) {
-            $chatId = json.asInt($node, $base + "/chat/id");
-        }
+        # message_id, chat and date are always present in a Bot API Message.
+        $m.messageId = json.asInt($node, $base + "/message_id");
+        $m.chatId = json.asInt($node, $base + "/chat/id");
+        $m.date = json.asInt($node, $base + "/date");
         if (json.has($node, $base + "/text")) {
-            $text = json.asString($node, $base + "/text");
-        }
-        if (json.has($node, $base + "/date")) {
-            $date = json.asInt($node, $base + "/date");
+            $m.text = json.asString($node, $base + "/text");
         }
     } catch (e) {
         malformed($e);
     }
-    return Message{messageId: $msgId, chatId: $chatId, text: $text, date: $date};
+    if (json.has($node, $base + "/from")) {
+        $m.from = parseUser($node, $base + "/from");
+    }
+    return $m;
+}
+
+# requireObject throws a telegram error unless the value at `ptr` is a JSON
+# object: a reply or update whose payload is missing or of another type is
+# malformed, not an empty value.
+func requireObject(node as json.Value, ptr as string) {
+    def t as string init json.typeOf($node, $ptr);
+    if ($t != "map") {
+        fail("malformed response: {$ptr} is {$t}, not an object");
+    }
 }
 
 # resultList returns the elements of the `/result` array, one json.Value each.
@@ -479,33 +543,45 @@ func parseUpdates(node as json.Value) {
 }
 
 /**
- * Parse one raw update (an element of `getUpdatesRaw`) into an `Update`. Pure:
- * no network. Only a `message` is read; for a button press, pass the same
- * value to `parseCallbackQuery`.
+ * Parse one raw update (an element of `getUpdatesRaw`, or a webhook body) into
+ * a tagged `Update`. Pure: no network. `kind` names the update's payload; the
+ * four message kinds fill `message`, a button press fills `callbackQuery`, and
+ * any other kind is tagged only (read it from the raw JSON).
  * @param update {json.Value} the decoded update object
- * @return {Update} the update id and its message, if it carries one
- * @throws {TelegramError} kind "telegram" when `update_id` is missing or a field has the wrong type
+ * @return {Update} the update id, its kind and its parsed payload
+ * @throws {TelegramError} kind "telegram" when `update_id` is missing, the
+ *         update is not an object, or a field has the wrong type
  */
 export func parseUpdate(update as json.Value) {
     def updateId as int init 0;
-    def hasMsg as bool init false;
-    def msg as Message;
+    def kind as string init "";
     try {
         $updateId = json.asInt($update, "/update_id");
-        $hasMsg = json.has($update, "/message");
+        for (def k in json.keys($update, "")) {
+            if ($k != "update_id" and $kind == "") {
+                $kind = $k;
+            }
+        }
     } catch (e) {
         malformed($e);
     }
-    if ($hasMsg) {
-        $msg = parseMessage($update, "/message");
+    def u as Update;
+    $u.updateId = $updateId;
+    $u.kind = $kind;
+    $u.hasMessage = $kind == "message";
+    if (lists.contains(MESSAGE_KINDS, $kind)) {
+        $u.message = parseMessage($update, "/" + $kind);
+    } elseif ($kind == "callback_query") {
+        $u.callbackQuery = parseCallbackQuery($update);
     }
-    return Update{updateId: $updateId, hasMessage: $hasMsg, message: $msg};
+    return $u;
 }
 
 /**
  * Parse an incoming update's `callback_query` into a `CallbackQuery`. The
  * `update` is the raw decoded JSON of one update object (a `json.Value`). Pure:
- * no network. Reads `/callback_query/{id,from,data,message/message_id}`; a field
+ * no network. Reads `/callback_query/{id,from,data,message/message_id,
+ * message/chat/id,inline_message_id}`; a field
  * that is absent lands as its zero value, and a field present but of the wrong
  * JSON type raises a `telegram` error (rather than a raw `json` one), so callers
  * catch malformed updates by the module's own error kind.
@@ -515,24 +591,27 @@ export func parseUpdate(update as json.Value) {
  */
 export func parseCallbackQuery(update as json.Value) {
     def base as string init "/callback_query";
-    def id as string init "";
-    def data as string init "";
-    def from as User;
-    def messageId as int init 0;
+    def q as CallbackQuery;
+    if (not json.has($update, $base)) {
+        return $q;
+    }
+    requireObject($update, $base);
     # Wrap the field reads so a wrong-typed field surfaces as a telegram error,
     # matching how the request path wraps a json.decode failure.
     try {
-        if (json.has($update, $base + "/id")) {
-            $id = json.asString($update, $base + "/id");
-        }
-        if (json.has($update, $base + "/from")) {
-            $from = parseUser($update, $base + "/from");
-        }
+        # id and from are always present in a Bot API CallbackQuery.
+        $q.id = json.asString($update, $base + "/id");
         if (json.has($update, $base + "/data")) {
-            $data = json.asString($update, $base + "/data");
+            $q.data = json.asString($update, $base + "/data");
         }
         if (json.has($update, $base + "/message/message_id")) {
-            $messageId = json.asInt($update, $base + "/message/message_id");
+            $q.messageId = json.asInt($update, $base + "/message/message_id");
+        }
+        if (json.has($update, $base + "/message/chat/id")) {
+            $q.chatId = json.asInt($update, $base + "/message/chat/id");
+        }
+        if (json.has($update, $base + "/inline_message_id")) {
+            $q.inlineMessageId = json.asString($update, $base + "/inline_message_id");
         }
     } catch (e) {
         if ($e.kind == "telegram") {
@@ -540,7 +619,8 @@ export func parseCallbackQuery(update as json.Value) {
         }
         fail("parseCallbackQuery: malformed callback_query: " + $e.message);
     }
-    return CallbackQuery{id: $id, from: $from, data: $data, messageId: $messageId};
+    $q.from = parseUser($update, $base + "/from");
+    return $q;
 }
 
 # --- inline keyboards (exported) --------------------------------------------
@@ -552,7 +632,9 @@ export func parseCallbackQuery(update as json.Value) {
  * @return {Button} the button
  */
 export func urlButton(text as string, url as string) {
-    return Button{text: $text, url: $url, callbackData: ""};
+    def b as Button init Button{text: $text, url: $url, callbackData: ""};
+    ensureButton($b);
+    return $b;
 }
 
 /**
@@ -564,7 +646,24 @@ export func urlButton(text as string, url as string) {
  * @return {Button} the button
  */
 export func inlineButton(text as string, callbackData as string) {
-    return Button{text: $text, url: "", callbackData: $callbackData};
+    def b as Button init Button{text: $text, url: "", callbackData: $callbackData};
+    ensureButton($b);
+    return $b;
+}
+
+# ensureButton checks a button against the Bot API's rules: a label, and
+# exactly one action, a URL or 1-64 bytes of callback data.
+func ensureButton(b as Button) {
+    if ($b.text == "") {
+        fail("a button needs a label");
+    }
+    if (($b.url == "") == ($b.callbackData == "")) {
+        fail("the button \"{$b.text}\" needs exactly one of a url and callback data");
+    }
+    def n as int init len(encoding.encode("utf-8", $b.callbackData));
+    if ($n > 64) {
+        fail("the callback data of \"{$b.text}\" is {$n} bytes, over Telegram's 64");
+    }
 }
 
 /**
@@ -574,6 +673,8 @@ export func inlineButton(text as string, callbackData as string) {
  * `{"text":...,"url":...}`; a callback button `{"text":...,"callback_data":...}`.
  * @param rows {list of list of Button} the keyboard rows
  * @return {string} the `reply_markup` JSON (a `{"inline_keyboard":[...]}` object)
+ * @throws {TelegramError} kind "telegram" on a button without a label, without
+ *         exactly one action, or with callback data over 64 bytes
  */
 export func renderInlineKeyboard(rows as list of list of Button) {
     def markup as json.Value init json.map();
@@ -583,6 +684,8 @@ export func renderInlineKeyboard(rows as list of list of Button) {
         $markup = json.append($markup, "/inline_keyboard", json.list());
         def rowPtr as string init "/inline_keyboard/{$r}";
         for (def btn in $row) {
+            # A Button literal skips urlButton / inlineButton: check it here too.
+            ensureButton($btn);
             def b as json.Value init json.map();
             $b = json.set($b, "/text", $btn.text);
             if (len($btn.url) > 0) {
@@ -646,6 +749,7 @@ export func getMe(b as Bot) {
  * @throws {TelegramError} kind "telegram" on an API error
  */
 export func sendMessage(b as Bot, chatId as int, text as string) {
+    ensureText($text);
     def params as map of string to string init {};
     $params["chat_id"] = convert.toString($chatId);
     $params["text"] = $text;
@@ -663,6 +767,7 @@ export func sendMessage(b as Bot, chatId as int, text as string) {
  * @throws {TelegramError} kind "telegram" on an API error
  */
 export func sendMessageWith(b as Bot, chatId as int, text as string, parseMode as string) {
+    ensureText($text);
     def params as map of string to string init {};
     $params["chat_id"] = convert.toString($chatId);
     $params["text"] = $text;
@@ -722,6 +827,7 @@ export func sendMessageWithKeyboard(
     chatId as int,
     text as string,
     rows as list of list of Button) {
+    ensureText($text);
     def params as map of string to string init {};
     $params["chat_id"] = convert.toString($chatId);
     $params["text"] = $text;
@@ -739,6 +845,13 @@ export func sendMessageWithKeyboard(
  * @throws {TelegramError} kind "telegram" on an API error
  */
 export func answerCallbackQuery(b as Bot, callbackId as string, text as string) {
+    if ($callbackId == "") {
+        fail("answerCallbackQuery needs the CallbackQuery.id");
+    }
+    def n as int init len(strings.chars($text));
+    if ($n > 200) {
+        fail("a callback answer is at most 200 characters, got {$n}");
+    }
     def params as map of string to string init {};
     $params["callback_query_id"] = $callbackId;
     if (len($text) > 0) {
@@ -796,9 +909,9 @@ export func sendDocumentFile(b as Bot, chatId as int, filePath as string, conten
 /**
  * Long-poll for updates. Pass `offset` as the last processed `updateId + 1` (0
  * for the first call) and `timeoutSec` as the long-poll wait in seconds; the HTTP
- * read is bounded a few seconds beyond that. An `Update` carries only a text
- * message; any other kind (a button press, an edit) arrives with `hasMessage`
- * false and its content dropped. Use `getUpdatesRaw` to see it.
+ * read is bounded a few seconds beyond that. Every update comes back tagged by
+ * its `kind`: messages and edits carry `message`, a button press
+ * `callbackQuery`; other kinds are tagged only (`getUpdatesRaw` has their JSON).
  * @param b {Bot} the bot
  * @param offset {int} the first update id to fetch (last processed + 1)
  * @param timeoutSec {int} the long-poll timeout in seconds
@@ -806,6 +919,7 @@ export func sendDocumentFile(b as Bot, chatId as int, filePath as string, conten
  * @throws {TelegramError} kind "telegram" on an API error
  */
 export func getUpdates(b as Bot, offset as int, timeoutSec as int) {
+    ensurePollTimeout($timeoutSec);
     def params as map of string to string init {};
     $params["offset"] = convert.toString($offset);
     $params["timeout"] = convert.toString($timeoutSec);
@@ -823,10 +937,423 @@ export func getUpdates(b as Bot, offset as int, timeoutSec as int) {
  * @throws {TelegramError} kind "telegram" on an API error
  */
 export func getUpdatesRaw(b as Bot, offset as int, timeoutSec as int) {
+    ensurePollTimeout($timeoutSec);
     def params as map of string to string init {};
     $params["offset"] = convert.toString($offset);
     $params["timeout"] = convert.toString($timeoutSec);
     return resultList(call($b, "getUpdates", $params, ($timeoutSec + 5) * 1000));
+}
+
+# --- editing messages (exported) -------------------------------------------
+
+/**
+ * Replace the text of a message the bot sent. Telegram drops the message's
+ * inline keyboard unless one is sent along: use `editMessageTextWithKeyboard`
+ * to keep or change it.
+ * @param b {Bot} the bot
+ * @param chatId {int} the chat of the message
+ * @param messageId {int} the message (`Message.messageId`, `CallbackQuery.messageId`)
+ * @param text {string} the new text, not empty
+ * @return {Message} the edited message
+ * @throws {TelegramError} kind "telegram" on an empty text, a message id below
+ *         1 (nothing sent), or an API error
+ */
+export func editMessageText(b as Bot, chatId as int, messageId as int, text as string) {
+    return parseMessage(
+        call($b, "editMessageText", editParams($chatId, $messageId, $text), DEFAULT_TIMEOUT_MS),
+        "/result");
+}
+
+/**
+ * Replace the text of a message and its inline keyboard in one call; the
+ * usual answer to a button press.
+ * @param b {Bot} the bot
+ * @param chatId {int} the chat of the message
+ * @param messageId {int} the message
+ * @param text {string} the new text, not empty
+ * @param rows {list of list of Button} the new keyboard ([] removes it)
+ * @return {Message} the edited message
+ * @throws {TelegramError} kind "telegram" as `editMessageText`
+ */
+export func editMessageTextWithKeyboard(
+    b as Bot,
+    chatId as int,
+    messageId as int,
+    text as string,
+    rows as list of list of Button) {
+    def params as map of string to string init editParams($chatId, $messageId, $text);
+    $params["reply_markup"] = renderInlineKeyboard($rows);
+    return parseMessage(call($b, "editMessageText", $params, DEFAULT_TIMEOUT_MS), "/result");
+}
+
+/**
+ * Replace only the inline keyboard of a message.
+ * @param b {Bot} the bot
+ * @param chatId {int} the chat of the message
+ * @param messageId {int} the message
+ * @param rows {list of list of Button} the new keyboard ([] removes it)
+ * @return {Message} the edited message
+ * @throws {TelegramError} kind "telegram" on a message id below 1 (nothing
+ *         sent) or an API error
+ */
+export func editMessageReplyMarkup(
+    b as Bot,
+    chatId as int,
+    messageId as int,
+    rows as list of list of Button) {
+    ensureMessageId($messageId);
+    def params as map of string to string init {};
+    $params["chat_id"] = convert.toString($chatId);
+    $params["message_id"] = convert.toString($messageId);
+    $params["reply_markup"] = renderInlineKeyboard($rows);
+    return parseMessage(call($b, "editMessageReplyMarkup", $params, DEFAULT_TIMEOUT_MS), "/result");
+}
+
+# editParams are the chat, message and text of an editMessageText call.
+func editParams(chatId as int, messageId as int, text as string) {
+    ensureMessageId($messageId);
+    ensureText($text);
+    def params as map of string to string init {};
+    $params["chat_id"] = convert.toString($chatId);
+    $params["message_id"] = convert.toString($messageId);
+    $params["text"] = $text;
+    return $params;
+}
+
+# ensureText refuses an empty message text, which Telegram refuses too.
+func ensureText(text as string) {
+    if ($text == "") {
+        fail("the message text must not be empty");
+    }
+}
+
+# ensureMessageId refuses an id no message has.
+func ensureMessageId(messageId as int) {
+    if ($messageId < 1) {
+        fail("the message id must be at least 1, got {$messageId}");
+    }
+}
+
+# --- the command menu (exported) --------------------------------------------
+
+/**
+ * A command menu entry, checked: `command` without the leading "/", 1-32 of
+ * a-z, 0-9 and _; `description` 1-256 characters.
+ * @param command {string} the command ("start", "help")
+ * @param description {string} what it does
+ * @return {BotCommand} the entry
+ * @throws {TelegramError} kind "telegram" on a malformed command or description
+ */
+export func botCommand(command as string, description as string) {
+    ensureCommand(BotCommand{command: $command, description: $description});
+    return BotCommand{command: $command, description: $description};
+}
+
+/**
+ * Set the bot's command menu (the list a user sees after typing "/"), for
+ * every chat and language. Every entry is checked before anything is sent.
+ * @param b {Bot} the bot
+ * @param commands {list of BotCommand} the menu, in display order (at most 100)
+ * @return {bool} true on success
+ * @throws {TelegramError} kind "telegram" on a malformed entry, a command
+ *         listed twice, more than 100 entries, or an API error
+ */
+export func setMyCommands(b as Bot, commands as list of BotCommand) {
+    if (len($commands) > 100) {
+        fail("a command menu holds at most 100 commands, got {len($commands)}");
+    }
+    def seen as list of string init [];
+    def menu as json.Value init json.list();
+    for (def cmd in $commands) {
+        ensureCommand($cmd);
+        if (lists.contains($seen, $cmd.command)) {
+            fail("the command \"{$cmd.command}\" is listed twice");
+        }
+        $seen[] = $cmd.command;
+        def entry as json.Value init json.map();
+        $entry = json.set($entry, "/command", $cmd.command);
+        $entry = json.set($entry, "/description", $cmd.description);
+        $menu = json.append($menu, "", $entry);
+    }
+    def params as map of string to string init {};
+    $params["commands"] = json.encode($menu);
+    return resultBool(call($b, "setMyCommands", $params, DEFAULT_TIMEOUT_MS));
+}
+
+/**
+ * Remove the bot's command menu (for every chat and language).
+ * @param b {Bot} the bot
+ * @return {bool} true on success
+ * @throws {TelegramError} kind "telegram" on an API error
+ */
+export func deleteMyCommands(b as Bot) {
+    def params as map of string to string init {};
+    return resultBool(call($b, "deleteMyCommands", $params, DEFAULT_TIMEOUT_MS));
+}
+
+/**
+ * Read the bot's command menu (for every chat and language).
+ * @param b {Bot} the bot
+ * @return {list of BotCommand} the menu, in display order
+ * @throws {TelegramError} kind "telegram" on an API error or a malformed reply
+ */
+export func getMyCommands(b as Bot) {
+    def params as map of string to string init {};
+    def out as list of BotCommand init [];
+    for (def entry in resultList(call($b, "getMyCommands", $params, DEFAULT_TIMEOUT_MS))) {
+        try {
+            $out[] = BotCommand{
+                command: json.asString($entry, "/command"),
+                description: json.asString($entry, "/description")
+            };
+        } catch (e) {
+            malformed($e);
+        }
+    }
+    return $out;
+}
+
+# ensureCommand checks a menu entry against the Bot API's rules.
+func ensureCommand(cmd as BotCommand) {
+    if (not regex.matches(COMMAND_PATTERN, $cmd.command)) {
+        fail("the command \"{$cmd.command}\" must be 1-32 of a-z, 0-9 and _, without the /");
+    }
+    def n as int init len(strings.chars($cmd.description));
+    if ($n < 1 or $n > 256) {
+        fail("the description of /{$cmd.command} must be 1-256 characters, got {$n}");
+    }
+}
+
+# --- webhooks (exported) ----------------------------------------------------
+
+/**
+ * Have Telegram deliver updates to an HTTPS URL instead of `getUpdates`.
+ * Telegram sends `secretToken` in the `X-Telegram-Bot-Api-Secret-Token`
+ * header of every delivery; `webhookUpdate` / `parseWebhook` refuse a request
+ * without it, so anyone else posting to the URL is turned away.
+ * @param b {Bot} the bot
+ * @param url {string} the https:// URL Telegram posts updates to
+ * @param secretToken {string} 1-256 of A-Z, a-z, 0-9, _ and -
+ * @return {bool} true on success
+ * @throws {TelegramError} kind "telegram" on a URL that is not https://, a
+ *         malformed secret token (nothing sent), or an API error
+ */
+export func setWebhook(b as Bot, url as string, secretToken as string) {
+    if (not strings.startsWith(strings.lower($url), "https://") or len($url) <= 8 or
+        strings.contains($url, " ")) {
+        fail("the webhook URL must be an https:// URL");
+    }
+    ensureSecretToken($secretToken);
+    def params as map of string to string init {};
+    $params["url"] = $url;
+    $params["secret_token"] = $secretToken;
+    return resultBool(call($b, "setWebhook", $params, DEFAULT_TIMEOUT_MS));
+}
+
+/**
+ * Stop webhook delivery, so `getUpdates` works again.
+ * @param b {Bot} the bot
+ * @param dropPendingUpdates {bool} discard the updates not delivered yet
+ * @return {bool} true on success
+ * @throws {TelegramError} kind "telegram" on an API error
+ */
+export func deleteWebhook(b as Bot, dropPendingUpdates as bool) {
+    def params as map of string to string init {};
+    if ($dropPendingUpdates) {
+        $params["drop_pending_updates"] = "true";
+    }
+    return resultBool(call($b, "deleteWebhook", $params, DEFAULT_TIMEOUT_MS));
+}
+
+/**
+ * Read the bot's webhook state: its URL ("" while polling), pending updates
+ * and the last delivery error.
+ * @param b {Bot} the bot
+ * @return {WebhookInfo} the state
+ * @throws {TelegramError} kind "telegram" on an API error or a malformed reply
+ */
+export func getWebhookInfo(b as Bot) {
+    def params as map of string to string init {};
+    def node as json.Value init call($b, "getWebhookInfo", $params, DEFAULT_TIMEOUT_MS);
+    def info as WebhookInfo;
+    try {
+        $info.url = optString($node, "/result/url");
+        $info.hasCustomCertificate = json.has($node, "/result/has_custom_certificate") and
+            json.asBool($node, "/result/has_custom_certificate");
+        $info.pendingUpdateCount = optInt($node, "/result/pending_update_count");
+        $info.lastErrorDate = optInt($node, "/result/last_error_date");
+        $info.lastErrorMessage = optString($node, "/result/last_error_message");
+        $info.maxConnections = optInt($node, "/result/max_connections");
+        $info.ipAddress = optString($node, "/result/ip_address");
+    } catch (e) {
+        malformed($e);
+    }
+    return $info;
+}
+
+/**
+ * Check and parse one webhook delivery. Pure: no network. The secret token is
+ * compared in constant time before the body is read, so a request without the
+ * right token never reaches the JSON parser.
+ * @param secretHeader {string} the request's `X-Telegram-Bot-Api-Secret-Token` value
+ * @param body {string} the request body
+ * @param secretToken {string} the token given to `setWebhook`
+ * @return {Update} the delivered update, tagged by kind
+ * @throws {TelegramError} kind "telegram": status 401 for a missing or wrong
+ *         token, status 400 for a body that is not an update
+ */
+export func parseWebhook(secretHeader as string, body as string, secretToken as string) {
+    checkSecret($secretHeader, $secretToken);
+    return webhookUpdateOf($body);
+}
+
+# webhookUpdateOf parses a delivery whose secret token was checked: a body
+# that is not an update is a telegram error with status 400.
+func webhookUpdateOf(body as string) {
+    def node as json.Value;
+    try {
+        $node = json.decode($body);
+    } catch (e) {
+        if ($e.kind == "limit") {
+            throw $e;
+        }
+        failStatus("webhook body is not JSON", 400);
+    }
+    def u as Update;
+    try {
+        $u = parseUpdate($node);
+    } catch (e) {
+        if ($e.kind != "telegram") {
+            throw $e;
+        }
+        failStatus("webhook body is not an update: " + $e.message, 400);
+    }
+    return $u;
+}
+
+/**
+ * The update a `web` route received from Telegram's webhook: checks the
+ * secret token header, then parses the body. A request without the right
+ * token is answered 401 and a body that is not an update 400 (a
+ * `web.WebError`), so a handler is just
+ * `def u as telegram.Update init telegram.webhookUpdate($ctx, $secret);`.
+ * @param ctx {web.Context} the request
+ * @param secretToken {string} the token given to `setWebhook`
+ * @return {Update} the delivered update
+ * @throws {web.WebError} kind "web" with status 401 or 400 for a refused request;
+ *         kind "limit" for a body past `json`'s caps
+ */
+export func webhookUpdate(ctx as web.Context, secretToken as string) {
+    def header as string init web.header($ctx, WEBHOOK_SECRET_HEADER);
+    def u as Update;
+    try {
+        # The token first: the body of a request without it is never read.
+        checkSecret($header, $secretToken);
+        $u = webhookUpdateOf(webhookBody(web.body($ctx)));
+    } catch (e) {
+        if ($e.kind != "telegram") {
+            throw $e;
+        }
+        def status as int init 400;
+        if ($e.status == 401) {
+            $status = 401;
+        }
+        throw web.WebError{kind: "web", message: $e.message, status: $status};
+    }
+    return $u;
+}
+
+# checkSecret compares a delivery's secret token header with the bot's in
+# constant time. The SHA-256 digests are compared, not the strings: their
+# lengths are equal, so the timing does not tell the secret's length either.
+func checkSecret(secretHeader as string, secretToken as string) {
+    ensureSecretToken($secretToken);
+    if (not hash.equal(
+        hash.compute("sha256", encoding.encode("utf-8", $secretHeader)),
+        hash.compute("sha256", encoding.encode("utf-8", $secretToken)))) {
+        failStatus("webhook request without the right secret token", 401);
+    }
+}
+
+# webhookBody is a webhook request body as text; one that is not UTF-8 is a
+# telegram error with status 400.
+func webhookBody(raw as bytes) {
+    def text as string init "";
+    try {
+        $text = encoding.decode("utf-8", $raw);
+    } catch (e) {
+        failStatus("webhook body is not UTF-8", 400);
+    }
+    return $text;
+}
+
+# ensureSecretToken checks a webhook secret token against the Bot API's rules;
+# an empty one would accept every request.
+func ensureSecretToken(token as string) {
+    if (not regex.matches(SECRET_TOKEN_PATTERN, $token)) {
+        fail("the webhook secret token must be 1-256 of A-Z, a-z, 0-9, _ and -");
+    }
+}
+
+# optString reads an optional string field.
+func optString(node as json.Value, ptr as string) {
+    if (json.has($node, $ptr)) {
+        return json.asString($node, $ptr);
+    }
+    return "";
+}
+
+# optInt reads an optional int field.
+func optInt(node as json.Value, ptr as string) {
+    if (json.has($node, $ptr)) {
+        return json.asInt($node, $ptr);
+    }
+    return 0;
+}
+
+# --- flood control (exported) -----------------------------------------------
+
+/**
+ * Wait out a flood-control error (429): sleep its `retryAfter` seconds and
+ * return true, so the caller retries; return false at once when the error
+ * asks for no wait or a longer one than `maxWaitSec`, so the caller gives up.
+ * @param e {TelegramError} the caught error (kind "telegram")
+ * @param maxWaitSec {int} the longest wait worth it, in seconds
+ * @return {bool} true after waiting, false when the caller should not retry
+ * @throws {TelegramError} kind "telegram" on a negative `maxWaitSec`
+ * @example
+ * while (true) {
+ *     try {
+ *         telegram.sendMessage($bot, $chat, "hi");
+ *         break;
+ *     } catch (e) {
+ *         if ($e.kind != "telegram" or not telegram.waitForRetry($e, 60)) {
+ *             throw $e;
+ *         }
+ *     }
+ * }
+ */
+export func waitForRetry(e as TelegramError, maxWaitSec as int) {
+    if ($maxWaitSec < 0) {
+        fail("the longest wait must not be negative, got {$maxWaitSec}");
+    }
+    if ($e.retryAfter <= 0 or $e.retryAfter > $maxWaitSec) {
+        return false;
+    }
+    time.sleep(time.fromSeconds($e.retryAfter));
+    return true;
+}
+
+# The longest long poll accepted, in seconds; Telegram itself holds a poll
+# for at most about 50.
+def const MAX_POLL_SECONDS as int init 3600;
+
+# ensurePollTimeout refuses a long-poll timeout the read deadline cannot be
+# derived from: a negative one, or one past MAX_POLL_SECONDS.
+func ensurePollTimeout(timeoutSec as int) {
+    if ($timeoutSec < 0 or $timeoutSec > MAX_POLL_SECONDS) {
+        fail("the long-poll timeout must be 0 to {MAX_POLL_SECONDS} seconds, got {$timeoutSec}");
+    }
 }
 
 # httpOptions is the http.Options a positional timeout stands for: 0 means no

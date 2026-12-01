@@ -12,6 +12,7 @@
  */
 use encoding;
 use httpd;
+use maps;
 use os;
 use task;
 use testing;
@@ -146,7 +147,7 @@ func testParseUser() {
 func testParseUpdates() {
     def body as string init '{"ok":true,"result":[' +
         '{"update_id":100,"message":{"message_id":1,"chat":{"id":5},"date":1,"text":"first"}},' +
-        '{"update_id":101,"edited_message":{"message_id":2}}]}';
+        '{"update_id":101,"edited_message":{"message_id":2,"chat":{"id":5},"date":1}}]}';
     def us as list of Update init parseUpdates(json.decode($body));
     testing.assertEqual(len($us), 2);
     testing.assertEqual($us[0].updateId, 100);
@@ -477,7 +478,8 @@ func testParseUpdate() {
     testing.assertTrue($u.hasMessage);
     testing.assertEqual($u.message.text, "hi");
     def press as Update init parseUpdate(json.decode('{"update_id":301,' +
-        '"callback_query":{"id":"cbq-1","data":"ping"}}'));
+        '"callback_query":{"id":"cbq-1","data":"ping",' +
+        '"from":{"id":42,"is_bot":false,"first_name":"Ada"}}}'));
     testing.assertEqual($press.updateId, 301);
     testing.assertTrue(not $press.hasMessage);
 }
@@ -491,7 +493,7 @@ func testGetUpdatesRawKeepsButtonPresses() {
             '{"ok":true,"result":[{"update_id":100,"message":{"message_id":1,' +
                 '"chat":{"id":5},"date":1,"text":"ping"}},' +
                 '{"update_id":101,"callback_query":{"id":"cbq-7","data":"close",' +
-                '"from":{"id":42,"first_name":"Ada"}}}]}');
+                '"from":{"id":42,"is_bot":false,"first_name":"Ada"}}}]}');
     };
     def raw as list of json.Value init getUpdatesRaw(localBot($srv), 7, 0);
     def seen as Seen init task.wait($t);
@@ -627,4 +629,450 @@ func testTransportFailedRedactsAGenericKind() {
         testing.assertEqual($e.kind, "timeout");
         testing.assertEqual($e.message, "telegram: GET /bot<redacted>/getMe timed out");
     }
+}
+
+# --- 0.5.0: tagged updates, edits, commands, webhooks, flood control -------
+
+def const SECRET as string init "s3cret-TOKEN_1";
+
+# Every update kind is tagged; messages and edits fill `message`, a button
+# press `callbackQuery`, anything else only the tag.
+func testUpdatesAreTaggedByKind() {
+    def body as string init '{"ok":true,"result":[' +
+        '{"update_id":1,"message":{"message_id":1,"chat":{"id":5},"date":1,"text":"hi",' +
+        '"from":{"id":42,"is_bot":false,"first_name":"Ada","username":"ada"}}},' +
+        '{"update_id":2,"edited_message":{"message_id":1,"chat":{"id":5},"date":1,"text":"hi!"}},' +
+        '{"update_id":3,"callback_query":{"id":"cbq-1","data":"ping",' +
+        '"from":{"id":42,"is_bot":false,"first_name":"Ada"},' +
+        '"message":{"message_id":9,"chat":{"id":-100}}}},' +
+        '{"update_id":4,"my_chat_member":{"chat":{"id":5}}},' +
+        '{"update_id":5}]}';
+    def us as list of Update init parseUpdates(json.decode($body));
+    testing.assertEqual($us[0].kind, "message");
+    testing.assertTrue($us[0].hasMessage);
+    testing.assertEqual($us[0].message.from.username, "ada");
+    testing.assertEqual($us[1].kind, "edited_message");
+    testing.assertFalse($us[1].hasMessage);
+    testing.assertEqual($us[1].message.text, "hi!");
+    testing.assertEqual($us[2].kind, "callback_query");
+    testing.assertEqual($us[2].callbackQuery.data, "ping");
+    testing.assertEqual($us[2].callbackQuery.chatId, -100);
+    testing.assertEqual($us[2].callbackQuery.messageId, 9);
+    testing.assertEqual($us[3].kind, "my_chat_member");
+    testing.assertEqual($us[4].kind, "");
+}
+
+func testCallbackQueryOfAnInlineMessage() {
+    def cq as CallbackQuery init parseCallbackQuery(json.decode(
+        '{"update_id":1,"callback_query":{"id":"c","inline_message_id":"AAQ-x","data":"d",' +
+            '"from":{"id":1,"is_bot":false,"first_name":"B"}}}'));
+    testing.assertEqual($cq.inlineMessageId, "AAQ-x");
+    testing.assertEqual($cq.chatId, 0);
+}
+
+func updateNotAnObject() {
+    parseUpdate(json.decode('[1]'));
+}
+
+func testUpdateNotAnObjectIsATelegramError() {
+    testing.assertThrows("updateNotAnObject", "telegram");
+}
+
+func testEditMessageTextWithKeyboard() {
+    def srv as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv);
+    def t as task of Seen init spawn {
+        return answerOne(
+            $srv,
+            '{"ok":true,"result":{"message_id":9,"chat":{"id":5},"date":1,"text":"done"}}');
+    };
+    def rows as list of list of Button init [[inlineButton("Again", "again")]];
+    def m as Message init editMessageTextWithKeyboard(localBot($srv), 5, 9, "done", $rows);
+    def seen as Seen init task.wait($t);
+    testing.assertEqual($seen.path, "/bot" + TOKEN + "/editMessageText");
+    def form as map of string to string init formOf($seen);
+    testing.assertEqual($form["chat_id"], "5");
+    testing.assertEqual($form["message_id"], "9");
+    testing.assertEqual($form["text"], "done");
+    testing.assertEqual($form["reply_markup"], renderInlineKeyboard($rows));
+    testing.assertEqual($m.text, "done");
+}
+
+func testEditMessageTextAndMarkup() {
+    def srv as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv);
+    def t as task of Seen init spawn {
+        return answerOne(
+            $srv,
+            '{"ok":true,"result":{"message_id":9,"chat":{"id":5},"date":1,"text":"x"}}');
+    };
+    editMessageText(localBot($srv), 5, 9, "x");
+    def seen as Seen init task.wait($t);
+    testing.assertFalse(maps.has(formOf($seen), "reply_markup"));
+
+    def srv2 as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv2);
+    def t2 as task of Seen init spawn {
+        return answerOne($srv2, '{"ok":true,"result":{"message_id":9,"chat":{"id":5},"date":1}}');
+    };
+    def none as list of list of Button init [];
+    editMessageReplyMarkup(localBot($srv2), 5, 9, $none);
+    def seen2 as Seen init task.wait($t2);
+    testing.assertEqual($seen2.path, "/bot" + TOKEN + "/editMessageReplyMarkup");
+    testing.assertEqual(formOf($seen2)["reply_markup"], '{"inline_keyboard":[]}');
+}
+
+func editEmptyText() {
+    editMessageText(botWith(TOKEN, "http://127.0.0.1:1"), 5, 9, "");
+}
+
+func editNoMessage() {
+    editMessageReplyMarkup(botWith(TOKEN, "http://127.0.0.1:1"), 5, 0, []);
+}
+
+# Bad edits are refused before anything is sent (port 1 would be "net").
+func testEditsCheckTheirInput() {
+    testing.assertThrows("editEmptyText", "telegram");
+    testing.assertThrows("editNoMessage", "telegram");
+}
+
+func testSetAndReadTheCommandMenu() {
+    def srv as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv);
+    def t as task of Seen init spawn {
+        return answerOne($srv, '{"ok":true,"result":true}');
+    };
+    testing.assertTrue(setMyCommands(
+        localBot($srv),
+        [botCommand("start", "Start the bot"), botCommand("help", "Show the commands")]));
+    def seen as Seen init task.wait($t);
+    testing.assertEqual($seen.path, "/bot" + TOKEN + "/setMyCommands");
+    testing.assertEqual(
+        formOf($seen)["commands"],
+        '[{"command":"start","description":"Start the bot"},' +
+            '{"command":"help","description":"Show the commands"}]');
+
+    def srv2 as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv2);
+    def t2 as task of Seen init spawn {
+        return answerOne($srv2, '{"ok":true,"result":[{"command":"start","description":"Start"}]}');
+    };
+    def menu as list of BotCommand init getMyCommands(localBot($srv2));
+    task.wait($t2);
+    testing.assertEqual(len($menu), 1);
+    testing.assertEqual($menu[0].command, "start");
+
+    def srv3 as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv3);
+    def t3 as task of Seen init spawn {
+        return answerOne($srv3, '{"ok":true,"result":true}');
+    };
+    testing.assertTrue(deleteMyCommands(localBot($srv3)));
+    testing.assertEqual(task.wait($t3).path, "/bot" + TOKEN + "/deleteMyCommands");
+}
+
+func commandWithSlash() {
+    botCommand("/start", "x");
+}
+
+func commandUpperCase() {
+    botCommand("Start", "x");
+}
+
+func commandNoDescription() {
+    botCommand("start", "");
+}
+
+func commandListedTwice() {
+    setMyCommands(
+        botWith(TOKEN, "http://127.0.0.1:1"),
+        [botCommand("a", "x"), botCommand("a", "y")]);
+}
+
+func commandStructUnchecked() {
+    setMyCommands(
+        botWith(TOKEN, "http://127.0.0.1:1"),
+        [BotCommand{command: "a b", description: "x"}]);
+}
+
+func testCommandsAreChecked() {
+    for (def name in [
+        "commandWithSlash",
+        "commandUpperCase",
+        "commandNoDescription",
+        "commandListedTwice",
+        "commandStructUnchecked"
+    ]) {
+        testing.assertThrows($name, "telegram");
+    }
+}
+
+func testWebhookSetupCalls() {
+    def srv as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv);
+    def t as task of Seen init spawn {
+        return answerOne($srv, '{"ok":true,"result":true}');
+    };
+    testing.assertTrue(setWebhook(localBot($srv), "https://bot.example.org/hook", SECRET));
+    def form as map of string to string init formOf(task.wait($t));
+    testing.assertEqual($form["url"], "https://bot.example.org/hook");
+    testing.assertEqual($form["secret_token"], SECRET);
+
+    def srv2 as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv2);
+    def t2 as task of Seen init spawn {
+        return answerOne($srv2, '{"ok":true,"result":true}');
+    };
+    testing.assertTrue(deleteWebhook(localBot($srv2), true));
+    testing.assertEqual(formOf(task.wait($t2))["drop_pending_updates"], "true");
+
+    def srv3 as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv3);
+    def t3 as task of Seen init spawn {
+        return answerOne(
+            $srv3,
+            '{"ok":true,"result":{"url":"https://bot.example.org/hook",' +
+                '"has_custom_certificate":false,"pending_update_count":3,' +
+                '"last_error_date":1700000000,"last_error_message":"Connection refused",' +
+                '"max_connections":40,"ip_address":"192.0.2.1"}}');
+    };
+    def info as WebhookInfo init getWebhookInfo(localBot($srv3));
+    task.wait($t3);
+    testing.assertEqual($info.url, "https://bot.example.org/hook");
+    testing.assertEqual($info.pendingUpdateCount, 3);
+    testing.assertEqual($info.lastErrorMessage, "Connection refused");
+    testing.assertEqual($info.maxConnections, 40);
+    testing.assertEqual($info.ipAddress, "192.0.2.1");
+}
+
+func webhookPlainHttp() {
+    setWebhook(botWith(TOKEN, "http://127.0.0.1:1"), "http://bot.example.org/hook", SECRET);
+}
+
+func webhookNoSecret() {
+    setWebhook(botWith(TOKEN, "http://127.0.0.1:1"), "https://bot.example.org/hook", "");
+}
+
+func webhookBadSecret() {
+    setWebhook(botWith(TOKEN, "http://127.0.0.1:1"), "https://bot.example.org/hook", "no spaces");
+}
+
+func testWebhookSetupIsChecked() {
+    testing.assertThrows("webhookPlainHttp", "telegram");
+    testing.assertThrows("webhookNoSecret", "telegram");
+    testing.assertThrows("webhookBadSecret", "telegram");
+}
+
+# The status a parseWebhook call fails with, 0 when it succeeds.
+func webhookStatus(header as string, body as string) {
+    try {
+        parseWebhook($header, $body, SECRET);
+    } catch (e) {
+        return $e.status;
+    }
+    return 0;
+}
+
+func testParseWebhookChecksTheSecretFirst() {
+    def body as string init '{"update_id":7,' +
+        '"message":{"message_id":1,"chat":{"id":5},"date":1,"text":"hi"}}';
+    testing.assertEqual(parseWebhook(SECRET, $body, SECRET).message.text, "hi");
+    testing.assertEqual(webhookStatus("", $body), 401);
+    testing.assertEqual(webhookStatus("s3cret-TOKEN_2", $body), 401);
+    # A wrong token is refused before the body is looked at.
+    testing.assertEqual(webhookStatus("wrong", "not json"), 401);
+    testing.assertEqual(webhookStatus(SECRET, "not json"), 400);
+    testing.assertEqual(webhookStatus(SECRET, '{"message":{}}'), 400);
+}
+
+# A web route handing the request to webhookUpdate.
+func hookRoute(ctx as web.Context) {
+    def u as Update init webhookUpdate($ctx, SECRET);
+    web.text($ctx, 200, $u.kind + ":" + $u.message.text);
+}
+
+# The status and body of one POST to the hook.
+func postHook(addr as string, header as string, body as string) {
+    def headers as map of string to string init {"Content-Type": "application/json"};
+    if ($header != "") {
+        $headers[WEBHOOK_SECRET_HEADER] = $header;
+    }
+    def r as http.Response init http.send(
+        "POST",
+        "http://" + $addr + "/hook",
+        $headers,
+        $body,
+        httpOptions(5000));
+    return convert.toString($r.status) + " " + strings.trim($r.body);
+}
+
+func testWebhookUpdateInAWebApp() {
+    def app as web.App init web.new();
+    $app = web.post($app, "/hook", hookRoute);
+    def srv as httpd.Server init httpd.listen("127.0.0.1:0");
+    def addr as string init httpd.address($srv);
+    def serving as task of null init spawn {
+        web.serveOn($app, $srv);
+    };
+    def body as string init '{"update_id":7,' +
+        '"message":{"message_id":1,"chat":{"id":5},"date":1,"text":"hi"}}';
+    def ok as string init postHook($addr, SECRET, $body);
+    def noToken as string init postHook($addr, "", $body);
+    def badBody as string init postHook($addr, SECRET, "[");
+    httpd.shutdown($srv);
+    task.wait($serving);
+    testing.assertEqual($ok, "200 message:hi");
+    testing.assertTrue(strings.startsWith($noToken, "401 "));
+    testing.assertTrue(strings.startsWith($badBody, "400 "));
+}
+
+func testWaitForRetry() {
+    def flood as TelegramError init TelegramError{
+        kind: "telegram",
+        message: "telegram: Too Many Requests",
+        errorCode: 429,
+        retryAfter: 1,
+        migrateToChatId: 0,
+        status: 429
+    };
+    testing.assertFalse(waitForRetry($flood, 0));
+    def start as time.Time init time.now();
+    testing.assertTrue(waitForRetry($flood, 5));
+    testing.assertTrue(time.milliseconds(time.sub(time.now(), $start)) >= 900);
+    def other as TelegramError init $flood;
+    $other.retryAfter = 0;
+    testing.assertFalse(waitForRetry($other, 60));
+}
+
+func waitNegative() {
+    def e as TelegramError;
+    waitForRetry($e, -1);
+}
+
+func testWaitForRetryRefusesANegativeBound() {
+    testing.assertThrows("waitNegative", "telegram");
+}
+
+# --- strictness: replies, updates and inputs Telegram would refuse ----------
+
+func messageNotAnObject() {
+    parseUpdate(json.decode('{"update_id":1,"message":5}'));
+}
+
+func messageWithoutChat() {
+    parseUpdate(json.decode('{"update_id":1,"message":{"message_id":1,"date":1}}'));
+}
+
+func senderNotAnObject() {
+    parseUpdate(json.decode('{"update_id":1,"message":{"message_id":1,"chat":{"id":5},"date":1,"from":5}}'));
+}
+
+func pressNotAnObject() {
+    parseUpdate(json.decode('{"update_id":1,"callback_query":"x"}'));
+}
+
+func pressWithoutSender() {
+    parseCallbackQuery(json.decode('{"update_id":1,"callback_query":{"id":"c"}}'));
+}
+
+func replyWithoutResult() {
+    parseMessage(json.decode('{"ok":true}'), "/result");
+}
+
+func userWithoutFirstName() {
+    parseUser(json.decode('{"result":{"id":1,"is_bot":true}}'), "/result");
+}
+
+# A payload that is missing, of the wrong type or without the fields Telegram
+# always sends is a telegram error, never a zero-valued struct.
+func testMalformedPayloadsAreRefused() {
+    for (def name in [
+        "messageNotAnObject",
+        "messageWithoutChat",
+        "senderNotAnObject",
+        "pressNotAnObject",
+        "pressWithoutSender",
+        "replyWithoutResult",
+        "userWithoutFirstName"
+    ]) {
+        testing.assertThrows($name, "telegram");
+    }
+}
+
+func urlButtonWithoutUrl() {
+    urlButton("Open", "");
+}
+
+func buttonWithoutLabel() {
+    inlineButton("", "x");
+}
+
+func callbackDataTooLong() {
+    inlineButton("Big", strings.replicate("é", 33));
+}
+
+func buttonWithBothActions() {
+    renderInlineKeyboard([[Button{text: "Both", url: "https://example.org", callbackData: "x"}]]);
+}
+
+func testButtonsAreChecked() {
+    for (def name in [
+        "urlButtonWithoutUrl",
+        "buttonWithoutLabel",
+        "callbackDataTooLong",
+        "buttonWithBothActions"
+    ]) {
+        testing.assertThrows($name, "telegram");
+    }
+    # 64 bytes is the most callback data may hold.
+    testing.assertEqual(
+        inlineButton("Max", strings.replicate("é", 32)).callbackData,
+        strings.replicate("é", 32));
+}
+
+func pollNegative() {
+    getUpdates(botWith(TOKEN, "http://127.0.0.1:1"), 0, -5);
+}
+
+func pollHuge() {
+    getUpdatesRaw(botWith(TOKEN, "http://127.0.0.1:1"), 0, 9223372036854775000);
+}
+
+# A poll timeout the read deadline cannot follow is refused before sending.
+func testPollTimeoutIsChecked() {
+    testing.assertThrows("pollNegative", "telegram");
+    testing.assertThrows("pollHuge", "telegram");
+}
+
+func sendEmptyText() {
+    sendMessage(botWith(TOKEN, "http://127.0.0.1:1"), 5, "");
+}
+
+func sendKeyboardEmptyText() {
+    sendMessageWithKeyboard(
+        botWith(TOKEN, "http://127.0.0.1:1"),
+        5,
+        "",
+        [[inlineButton("a", "a")]]);
+}
+
+func answerWithoutId() {
+    answerCallbackQuery(botWith(TOKEN, "http://127.0.0.1:1"), "", "");
+}
+
+func answerTooLong() {
+    answerCallbackQuery(botWith(TOKEN, "http://127.0.0.1:1"), "cbq", strings.replicate("x", 201));
+}
+
+# Inputs Telegram refuses are refused locally (port 1 would be kind "net").
+func testEmptyTextsAndAnswersAreRefused() {
+    for (def name in ["sendEmptyText", "sendKeyboardEmptyText", "answerWithoutId", "answerTooLong"]) {
+        testing.assertThrows($name, "telegram");
+    }
+}
+
+# The secret is compared by digest, so tokens of any length are told apart.
+func testSecretCompareByDigest() {
+    testing.assertEqual(webhookStatus(SECRET + "x", '{}'), 401);
+    testing.assertEqual(webhookStatus("s", '{}'), 401);
 }

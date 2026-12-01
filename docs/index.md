@@ -5,7 +5,8 @@
 
 A client for the [Telegram™ Bot API](https://core.telegram.org/bots/api) over
 Jennifer's `http` module: send messages, photos and files, attach inline
-keyboards, and poll for updates. The full API is on the
+keyboards and edit them on a button press, set the command menu, and receive
+updates by polling or through a webhook. The full API is on the
 [cheatsheet](cheatsheet.md).
 
 ## Conventions
@@ -76,7 +77,11 @@ telegram.sendMessageWithKeyboard($bot, 12345678, "build 1234 failed", $rows);
 ## Receiving updates
 
 `getUpdates` long-polls. Pass the last processed `updateId + 1` as the offset,
-so Telegram drops what you have seen:
+so Telegram drops what you have seen. Each `Update` is tagged by its `kind`:
+the four message kinds (`"message"`, `"edited_message"`, `"channel_post"`,
+`"edited_channel_post"`) fill `message`, a button press (`"callback_query"`)
+fills `callbackQuery`, and any other kind is tagged only. `hasMessage` is true
+for a new message alone, so an edit is not answered as a new one.
 
 ```jennifer
 def offset as int init 0;
@@ -84,34 +89,118 @@ while (true) {
     for (def u in telegram.getUpdates($bot, $offset, 30)) {
         $offset = $u.updateId + 1;
         if ($u.hasMessage) {
-            telegram.sendMessage($bot, $u.message.chatId, "you said: " + $u.message.text);
+            telegram.sendMessage($bot, $u.message.chatId, "hi " + $u.message.from.firstName);
         }
     }
 }
 ```
 
-`Update` carries text messages only: any other update, a button press
-included, arrives with `hasMessage` false and its content dropped. To see
-button presses, poll with `getUpdatesRaw`, which returns each update as decoded
-JSON. `parseUpdate` turns one into an `Update` and `parseCallbackQuery` reads
-its button press; acknowledge the press with `answerCallbackQuery` so the
-client stops its spinner:
+`getUpdatesRaw` returns the same updates as decoded JSON, for the kinds the
+deck does not read (`my_chat_member`, `inline_query`, ...).
+
+## An interactive bot
+
+A button press names its chat and message, so the bot can answer it by
+editing the message the button sits under. Acknowledge every press with
+`answerCallbackQuery`, or the client keeps its spinner going:
 
 ```jennifer
+def rows as list of list of telegram.Button init [[
+    telegram.inlineButton("+1", "inc"),
+    telegram.inlineButton("Reset", "reset")
+]];
+def count as int init 0;
 def offset as int init 0;
 while (true) {
-    for (def raw in telegram.getUpdatesRaw($bot, $offset, 30)) {
-        def u as telegram.Update init telegram.parseUpdate($raw);
+    for (def u in telegram.getUpdates($bot, $offset, 30)) {
         $offset = $u.updateId + 1;
-        def cq as telegram.CallbackQuery init telegram.parseCallbackQuery($raw);
-        if ($cq.id != "") {
-            telegram.answerCallbackQuery($bot, $cq.id, "got " + $cq.data);
-        } elseif ($u.hasMessage) {
-            telegram.sendMessage($bot, $u.message.chatId, "you said: " + $u.message.text);
+        try {
+            if ($u.hasMessage and $u.message.text == "/start") {
+                telegram.sendMessageWithKeyboard($bot, $u.message.chatId, "count: 0", $rows);
+            } elseif ($u.kind == "callback_query") {
+                def cq as telegram.CallbackQuery init $u.callbackQuery;
+                def next as int init 0;
+                if ($cq.data == "inc") {
+                    $next = $count + 1;
+                }
+                telegram.answerCallbackQuery($bot, $cq.id, "");
+                if ($cq.chatId != 0 and $next != $count) {
+                    telegram.editMessageTextWithKeyboard(
+                        $bot,
+                        $cq.chatId,
+                        $cq.messageId,
+                        "count: {$next}",
+                        $rows);
+                }
+                $count = $next;
+            }
+        } catch (e) {
+            io.printf("update %d failed (%s): %s\n", $u.updateId, $e.kind, $e.message);
         }
     }
 }
 ```
+
+Each update is handled in its own `try`: an API error for one (a user who
+blocked the bot answers 403) is logged, and the loop goes on. Telegram refuses
+an edit that changes nothing ("message is not modified"), hence the
+`$next != $count` check.
+
+`editMessageText` replaces the text alone; Telegram then drops the keyboard.
+`editMessageTextWithKeyboard` sends one along, and `editMessageReplyMarkup`
+changes only the keyboard (`[]` removes it). A press under an inline-mode
+message has `chatId` 0 and an `inlineMessageId` instead; the edit verbs take a
+chat message.
+
+The command menu is what a user sees after typing `/`:
+
+```jennifer
+telegram.setMyCommands($bot, [
+    telegram.botCommand("start", "Show the counter"),
+    telegram.botCommand("help", "What this bot does")
+]);
+```
+
+`botCommand` and `setMyCommands` check each entry (1-32 of `a-z`, `0-9`, `_`,
+a description of 1-256 characters, no command twice) before anything is
+sent. `getMyCommands` reads the menu back and `deleteMyCommands` clears it.
+
+## Webhooks
+
+Instead of polling, Telegram can post each update to an HTTPS URL. The secret
+token given to `setWebhook` comes back in the
+`X-Telegram-Bot-Api-Secret-Token` header of every delivery, and is what tells
+Telegram's requests from anyone else's; the deck requires one.
+
+```jennifer
+telegram.setWebhook($bot, "https://bot.example.org/telegram", os.getEnv("TELEGRAM_WEBHOOK_SECRET"));
+```
+
+In a `web` app, `webhookUpdate` checks the header (in constant time) before
+it reads the body, and answers a request without the right token with 401 and
+a body that is not an update with 400:
+
+```jennifer
+func telegramHook(ctx as web.Context) {
+    def u as telegram.Update init telegram.webhookUpdate($ctx, $secret);
+    try {
+        if ($u.hasMessage) {
+            telegram.sendMessage($bot, $u.message.chatId, "you said: " + $u.message.text);
+        }
+    } catch (e) {
+        io.eprintf("update %d failed (%s)\n", $u.updateId, $e.kind);
+    }
+    web.text($ctx, 200, "");
+}
+```
+
+Answer 200 even when handling the update failed: any other status makes
+Telegram deliver the same update again.
+
+`parseWebhook(header, body, secret)` does the same without `web`, throwing a
+`TelegramError` with `status` 401 or 400. `deleteWebhook` switches back to
+polling (`getUpdates` fails while a webhook is set), and `getWebhookInfo`
+reports the URL, pending updates and the last delivery error.
 
 ## Errors
 
@@ -132,14 +221,19 @@ parameters: `retryAfter` under flood control (429), `migrateToChatId` when a
 group became a supergroup. Every error of kind `"telegram"` is a
 `TelegramError`, so the fields are safe to read once the kind matches:
 
+`waitForRetry` waits out flood control: it sleeps the error's `retryAfter`
+and returns true, or returns false at once when there is nothing to wait for
+or the wait is longer than the bound, so a send can be retried in a loop:
+
 ```jennifer
-try {
-    telegram.sendMessage($bot, $chat, "hi");
-} catch (e) {
-    if ($e.kind == "telegram" and $e.retryAfter > 0) {
-        time.sleep(time.fromSeconds($e.retryAfter));
-    } else {
-        throw $e;
+while (true) {
+    try {
+        telegram.sendMessage($bot, $chat, "hi");
+        break;
+    } catch (e) {
+        if ($e.kind != "telegram" or not telegram.waitForRetry($e, 60)) {
+            throw $e;
+        }
     }
 }
 ```
@@ -152,7 +246,7 @@ Needs `net`, so it runs on the default `jennifer` binary. The stock
 ## Moving from `@jennifer/telegram`
 
 Up to 0.3.0 this deck was `@jennifer/telegram`. Change the `[decks]` entry to
-`"@deckyard/telegram" = "^0.4.0"` and the imports:
+`"@deckyard/telegram" = "^0.5.0"` and the imports:
 
 ```jennifer
 import "@deckyard/telegram/" as telegram;
@@ -172,7 +266,8 @@ import "@deckyard/telegram/" as telegram;     # after: jvc add @deckyard/telegra
 ```
 
 The deck adds `getUpdatesRaw` and `parseUpdate`, so button presses can be
-received at all. A reply with a field of the wrong type throws a `telegram`
+received at all, and since 0.5.0 tagged updates, message edits, the command
+menu, webhooks and `waitForRetry`. A reply with a field of the wrong type throws a `telegram`
 error where the module threw a `json` one.
 
 ## Trademarks
