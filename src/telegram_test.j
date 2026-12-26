@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * White-box tests for telegram: jennifer test src/telegram_test.j
@@ -94,7 +94,8 @@ func testCheckResponseThrowsOnError() {
 func testApiErrorsCarryTheirParameters() {
     try {
         checkResponse(
-            json.decode('{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 35",' +
+            json.decode('{"ok":false,"error_code":429,' +
+                '"description":"Too Many Requests: retry after 35",' +
                 '"parameters":{"retry_after":35}}'),
             429);
         throw Error{kind: "missed", message: "a 429"};
@@ -104,7 +105,8 @@ func testApiErrorsCarryTheirParameters() {
     }
     try {
         checkResponse(
-            json.decode('{"ok":false,"error_code":400,"description":"Bad Request: group chat was upgraded",' +
+            json.decode('{"ok":false,"error_code":400,' +
+                '"description":"Bad Request: group chat was upgraded",' +
                 '"parameters":{"migrate_to_chat_id":-1001234567890}}'),
             400);
         throw Error{kind: "missed", message: "a migrated group"};
@@ -631,7 +633,7 @@ func testTransportFailedRedactsAGenericKind() {
     }
 }
 
-# --- 0.5.0: tagged updates, edits, commands, webhooks, flood control -------
+# --- tagged updates, edits, commands, webhooks, flood control ---------------
 
 def const SECRET as string init "s3cret-TOKEN_1";
 
@@ -964,7 +966,8 @@ func messageWithoutChat() {
 }
 
 func senderNotAnObject() {
-    parseUpdate(json.decode('{"update_id":1,"message":{"message_id":1,"chat":{"id":5},"date":1,"from":5}}'));
+    parseUpdate(json.decode('{"update_id":1,"message":{"message_id":1,"chat":{"id":5},"date":1,' +
+        '"from":5}}'));
 }
 
 func pressNotAnObject() {
@@ -1066,8 +1069,8 @@ func answerTooLong() {
 
 # Inputs Telegram refuses are refused locally (port 1 would be kind "net").
 func testEmptyTextsAndAnswersAreRefused() {
-    for (def name in ["sendEmptyText", "sendKeyboardEmptyText", "answerWithoutId", "answerTooLong"]) {
-        testing.assertThrows($name, "telegram");
+    for (def fn in ["sendEmptyText", "sendKeyboardEmptyText", "answerWithoutId", "answerTooLong"]) {
+        testing.assertThrows($fn, "telegram");
     }
 }
 
@@ -1075,4 +1078,54 @@ func testEmptyTextsAndAnswersAreRefused() {
 func testSecretCompareByDigest() {
     testing.assertEqual(webhookStatus(SECRET + "x", '{}'), 401);
     testing.assertEqual(webhookStatus("s", '{}'), 401);
+}
+
+# answerLatin1 answers one request with a page that is not UTF-8, as a proxy
+# in front of the API may.
+func answerLatin1(srv as httpd.Server, status as int) {
+    def page as bytes init encoding.encode("utf-8", "Zugriff verweigert f");
+    $page[] = 0xfc;
+    httpd.respond(httpd.accept($srv), $status, $page);
+}
+
+func testAReplyThatIsNotUtf8KeepsItsStatus() {
+    def srv as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv);
+    def t as task of null init spawn {
+        answerLatin1($srv, 502);
+    };
+    def got as TelegramError;
+    try {
+        getMe(localBot($srv));
+    } catch (e) {
+        $got = $e;
+    }
+    task.wait($t);
+    testing.assertEqual($got.kind, "telegram");
+    testing.assertEqual($got.status, 502);
+}
+
+func testAMalformedApiErrorKeepsItsStatus() {
+    for (def bad in [
+        '{"ok":"yes"}',
+        '{"ok":false,"error_code":99999999999999999999999}',
+        '{"ok":false,"description":7}'
+    ]) {
+        def got as TelegramError;
+        try {
+            checkResponse(json.decode($bad), 403);
+        } catch (e) {
+            $got = $e;
+        }
+        testing.assertEqual($got.kind, "telegram");
+        testing.assertEqual($got.status, 403);
+    }
+}
+
+func resultIsAnObject() {
+    parseUpdates(json.decode('{"ok":true,"result":{}}'));
+}
+
+func testAnObjectIsNoUpdateList() {
+    testing.assertThrows("resultIsAnObject", "telegram");
 }

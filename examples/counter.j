@@ -1,7 +1,7 @@
 #!/usr/bin/env -S jennifer run
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * An interactive bot: TELEGRAM_BOT_TOKEN=... jennifer run examples/counter.j
@@ -25,31 +25,35 @@ if (len($token) == 0) {
 
 # handle answers one update and returns the new count.
 func handle(
-    bot as telegram.Bot,
+    botArg as telegram.Bot,
     u as telegram.Update,
-    count as int,
-    rows as list of list of telegram.Button) {
+    countArg as int,
+    rowsArg as list of list of telegram.Button) {
     if ($u.hasMessage and $u.message.text == "/start") {
-        telegram.sendMessageWithKeyboard($bot, $u.message.chatId, "count: {$count}", $rows);
-        return $count;
+        telegram.sendMessageWithKeyboard(
+            $botArg,
+            $u.message.chatId,
+            "count: {$countArg}",
+            $rowsArg);
+        return $countArg;
     }
     if ($u.kind != "callback_query") {
-        return $count;
+        return $countArg;
     }
     def cq as telegram.CallbackQuery init $u.callbackQuery;
     def next as int init 0;
     if ($cq.data == "inc") {
-        $next = $count + 1;
+        $next = $countArg + 1;
     }
-    telegram.answerCallbackQuery($bot, $cq.id, "");
+    telegram.answerCallbackQuery($botArg, $cq.id, "");
     # Telegram refuses an edit that changes nothing ("message is not modified").
-    if ($cq.chatId != 0 and $next != $count) {
+    if ($cq.chatId != 0 and $next != $countArg) {
         telegram.editMessageTextWithKeyboard(
-            $bot,
+            $botArg,
             $cq.chatId,
             $cq.messageId,
             "count: {$next}",
-            $rows);
+            $rowsArg);
     }
     return $next;
 }

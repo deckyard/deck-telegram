@@ -1,6 +1,6 @@
 [package]
 name = "@deckyard/telegram"
-version = "0.5.0"
+version = "0.6.0"
 description = "A Telegram Bot API client"
 license = "LGPL-3.0-only"
 authors = ["mplx <mplx@jennifer-lang.dev>"]
@@ -13,4 +13,4 @@ homepage = "https://github.com/deckyard/deck-telegram"
 manual = "https://deckyard.github.io/deck-telegram/"
 
 [engines]
-jennifer = ">=0.28.0"
+jennifer = ">=0.29.0"
