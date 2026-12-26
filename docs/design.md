@@ -1,6 +1,3 @@
-<!-- SPDX-License-Identifier: LGPL-3.0-only -->
-<!-- SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev> -->
-
 # Design
 
 ## Scope
@@ -31,12 +28,11 @@ It deliberately covers an interactive bot's loop, not the whole API:
 ## Decisions
 
 - **A deck, not a bundled module.** A client for one vendor's API belongs in
-  the deck ecosystem. The deck is one of the bundled modules that `jennifer`
-  moves out (M30.1 in its milestones, formerly M28.32) and keeps the module's
-  surface, so migrating changes only the import. It adds `getUpdatesRaw` and
-  `parseUpdate`, without which button presses could not be received, and
-  throws a `telegram` error where the module threw a `json` one for a field
-  of the wrong type.
+  the deck ecosystem. It replaces the bundled `telegram` module, removed in
+  0.28.0, and keeps the module's surface, so migrating changes only the
+  import. It adds `getUpdatesRaw` and `parseUpdate`, without which button
+  presses could not be received, and throws a `telegram` error where the
+  module threw a `json` one for a field of the wrong type.
 - **No state but the `Bot`.** The caller holds the bot and the polling
   `offset` and advances it past each processed update; the deck keeps no
   session, so a restart resumes where the caller says.
@@ -45,8 +41,8 @@ It deliberately covers an interactive bot's loop, not the whole API:
   `multipart/form-data` body (`buildUpload`, pure and testable) and send it as
   raw bytes, since a string round trip would corrupt binary files.
 - **Long-poll deadline follows the poll.** `getUpdates` sets the HTTP
-  deadline a few seconds beyond the long-poll `timeout`; other calls use a
-  30-second deadline.
+  idle timeout a few seconds beyond the long-poll `timeout`; other calls use
+  a 30-second idle timeout.
 - **Keyboards as values.** `urlButton` and `inlineButton` build a `Button`
   with exactly one action, and `renderInlineKeyboard` turns rows of them into
   the `reply_markup` JSON.
@@ -55,8 +51,7 @@ It deliberately covers an interactive bot's loop, not the whole API:
 - **Updates are tagged, not dropped.** `parseUpdate` sets `kind` to the
   update's payload field (Telegram sends one per update), fills `message` for
   the four message kinds and `callbackQuery` for a button press. `hasMessage`
-  keeps its meaning, a new message, so a loop written for 0.4.0 does not
-  start answering edits.
+  means a new message only, so a loop on it does not answer edits.
 - **A webhook needs its secret token.** `setWebhook` refuses a missing or
   malformed one, and `parseWebhook` / `webhookUpdate` compare the
   `X-Telegram-Bot-Api-Secret-Token` header before the body is decoded,
@@ -141,14 +136,11 @@ otherwise, so CI runs it offline.
 
 ## Dependencies on the interpreter
 
-- The floor is `>=0.28.0` (the calls 0.29.0 removes are replaced by their 0.28.0 forms), for the UTF-8 codecs of `encoding.encode` /
-  `decode` and `strings.replicate`; the bundled module is deprecated from
-  0.26.0 (M30.1).
-- `http.requestRawBody` for binary uploads, `multipart`, and `web` for
-  `webhookUpdate`, which stay in the interpreter after the bundled modules
-  are removed; `hash.equal` for the constant-time token check.
+- The floor is `>=0.29.0`, for the declared return types of the exported
+  functions (`func f(...) as T`), `http.sendBytes` and `web.WebError`.
+- `http.sendBytes` for binary uploads, `multipart`, and `web` for
+  `webhookUpdate`; `hash.equal` for the constant-time token check.
 - Thrown error structs (M28.50, M28.51); kind `"limit"` for caps (M28.54,
-  M28.68); `net.NetError` for socket failures (M28.65). On an interpreter
-  without transport error kinds a socket failure is a `TelegramError`.
+  M28.68); `net.NetError` for socket failures (M28.65).
 - `http` needs the `net` capability, so the deck runs on the default
   `jennifer` binary; `jennifer-tiny` has no network driver.

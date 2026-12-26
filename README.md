@@ -7,15 +7,9 @@
 A [Telegram™ Bot API](https://core.telegram.org/bots/api) client for
 [Jennifer](https://jennifer-lang.dev/) programs: send messages, photos and
 files, attach inline keyboards and edit them on a button press, set the
-command menu, and receive updates by polling or through a webhook. Replaces
-the `telegram` module of Jennifer's standard library (shipped since 0.18.0,
-deprecated from 0.26.0, removed in 0.28.0) with the same API and more; only
-the import differs.
+command menu, and receive updates by polling or through a webhook.
 
 This deck is part of [Deckyard](https://github.com/deckyard), community decks for [Jennifer](https://jennifer-lang.dev/).
-
-Up to 0.3.0 this deck was `@jennifer/telegram`. To switch, change the `[decks]`
-entry to `"@deckyard/telegram" = "^0.5.0"` and the imports to `"@deckyard/telegram/"`.
 
 **[Documentation](https://deckyard.github.io/deck-telegram/)**
 
@@ -42,7 +36,7 @@ telegram.sendMessage($bot, 12345678, "deploy finished");
 
 ## Requirements
 
-Jennifer 0.28.0 or newer and network access to the Telegram Bot API. Calls need
+Jennifer 0.29.0 or newer and network access to the Telegram Bot API. Calls need
 the default `jennifer` binary; the stock `jennifer-tiny` has no network driver.
 
 ## Development
