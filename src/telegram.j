@@ -233,9 +233,11 @@ func fail(msg as string) {
 
 # transportFailed rethrows an http failure with the token redacted: a
 # generic kind (GENERIC_KINDS: http's body cap, a deadline, a connection
-# closed mid-answer, a cancelled task) keeps its kind, anything else
-# (malformed framing) becomes a TelegramError. A net.NetError never reaches it (`e` is an Error):
-# the callers hand kind "net" to netFailed first.
+# closed mid-answer, a cancelled task) keeps its kind, anything else becomes a
+# TelegramError. Two structs never reach it, as `e` is an Error: the callers
+# hand kind "net" (net.NetError) to netFailed first, and make kind "http"
+# (malformed framing, a bad base URL; an http.HttpError since jennifer 0.31.0)
+# a TelegramError themselves.
 func transportFailed(e as Error, token as string) {
     if (lists.contains(GENERIC_KINDS, $e.kind)) {
         throw Error{kind: $e.kind, message: "telegram: " + redactToken($e.message, $token)};
@@ -398,6 +400,9 @@ func call(b as Bot, method as string, params as map of string to string, timeout
         if ($e.kind == "net") {
             netFailed($e, $b.token);
         }
+        if ($e.kind == "http") {
+            fail(redactToken($e.message, $b.token));
+        }
         transportFailed($e, $b.token);
     }
     def resp as http.Response init textResponse($raw);
@@ -435,6 +440,9 @@ func callMultipart(b as Bot, method as string, form as multipart.Built, timeoutM
     } catch (e) {
         if ($e.kind == "net") {
             netFailed($e, $b.token);
+        }
+        if ($e.kind == "http") {
+            fail(redactToken($e.message, $b.token));
         }
         transportFailed($e, $b.token);
     }

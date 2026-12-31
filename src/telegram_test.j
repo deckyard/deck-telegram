@@ -620,6 +620,54 @@ func testClosedAndTimeoutKeepTheirKinds() {
     net.close($listener);
 }
 
+# garbled answers one request with these bytes and closes once the client has.
+func garbled(listener as net.Listener, reply as string) {
+    def c as net.Conn init net.accept($listener);
+    net.readBytes($c, 65536);
+    net.writeBytes($c, encoding.encode("utf-8", $reply));
+    net.readAll($c);
+    net.close($c);
+}
+
+# An answer that is no HTTP, to a call or an upload, and a base URL `http`
+# refuses are a TelegramError.
+func testMalformedFramingIsATelegramError() {
+    def listener as net.Listener init net.listen("127.0.0.1:0");
+    def b as Bot init botWith(TOKEN, "http://" + net.address($listener));
+    def form as multipart.Built init multipart.build([
+        multipart.file("photo", "a.png", "image/png", encoding.encode("utf-8", "x"))
+    ]);
+    def badLength as string init "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n";
+    for (def reply in ["NOT-HTTP nonsense\r\n\r\n", $badLength]) {
+        for (def upload in [false, true]) {
+            def t as task of null init spawn {
+                garbled($listener, $reply);
+            };
+            try {
+                if ($upload) {
+                    callMultipart($b, "sendPhoto", $form, 5000);
+                } else {
+                    getMe($b);
+                }
+                throw Error{kind: "missed", message: "a garbled answer"};
+            } catch (e) {
+                testing.assertEqual($e.kind, "telegram");
+                testing.assertEqual($e.errorCode, 0);
+                testing.assertFalse(strings.contains($e.message, "TESTTOKEN"));
+            }
+            task.wait($t);
+        }
+    }
+    net.close($listener);
+    try {
+        getMe(botWith(TOKEN, "127.0.0.1:1"));
+        throw Error{kind: "missed", message: "a base URL without a scheme"};
+    } catch (e) {
+        testing.assertEqual($e.kind, "telegram");
+        testing.assertFalse(strings.contains($e.message, "TESTTOKEN"));
+    }
+}
+
 # transportFailed keeps a generic kind and redacts the token from its message.
 func testTransportFailedRedactsAGenericKind() {
     try {
